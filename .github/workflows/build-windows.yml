@@ -1,0 +1,125 @@
+name: Cloud Build Windows (Setup EXE + Portable ZIP)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '构建版本号 (例如 0.2.2)'
+        required: false
+        default: '0.2.2'
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 60
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: 安装 .NET 10 SDK (匹配 global.json)
+        uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+
+      - name: 确定版本号
+        id: meta
+        shell: pwsh
+        run: |
+          $ver = if ("${{ github.event.inputs.version }}" -ne "") { "${{ github.event.inputs.version }}" } else { "0.2.2" }
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          "tag=v$ver-fixed" >> $env:GITHUB_OUTPUT
+
+      - name: 下载并校验 MSYS2 libmpv 运行时
+        shell: pwsh
+        run: ./scripts/fetch-libmpv.ps1
+
+      - name: 还原依赖与编译
+        shell: pwsh
+        run: |
+          dotnet restore -p:Platform=x64 --locked-mode
+          if ($LASTEXITCODE -ne 0) { throw '还原失败' }
+          dotnet build -p:Platform=x64 --no-restore
+          if ($LASTEXITCODE -ne 0) { throw '编译失败' }
+
+      - name: 安装 Inno Setup 6.7.3 编译器
+        shell: pwsh
+        run: ./scripts/setup-inno-ci.ps1
+
+      - name: 发布 Native AOT 独立客户端并打包 EXE 与便携 ZIP
+        shell: pwsh
+        env:
+          BUILD_VERSION: ${{ steps.meta.outputs.version }}
+          UPDATE_REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repoRoot = (Get-Location).Path
+          $ver = $env:BUILD_VERSION
+          $fileVer = ($ver -split '-')[0] + '.0'
+          $appRoot = Join-Path $repoRoot 'artifacts\app'
+          $updaterOut = Join-Path $repoRoot 'artifacts\updater'
+          $distDir = Join-Path $repoRoot 'artifacts\dist'
+          New-Item -ItemType Directory -Path $appRoot, $updaterOut, $distDir -Force | Out-Null
+
+          $vsInstaller = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer'
+          if (-not (Get-Command vswhere.exe -ErrorAction SilentlyContinue) -and (Test-Path (Join-Path $vsInstaller 'vswhere.exe'))) {
+            $env:PATH = "$vsInstaller;$env:PATH"
+          }
+
+          & ./scripts/build-video-shaders.ps1 -Verify
+
+          dotnet publish src/Mambo.App/Mambo.App.csproj --no-restore -c Release -r win-x64 --self-contained true `
+            -p:Platform=x64 -p:PublishAot=true -p:WindowsAppSDKSelfContained=true -p:MamboIncludeDiagnostics=false `
+            "-p:Version=$ver" "-p:FileVersion=$fileVer" "-p:InformationalVersion=$ver" `
+            "-p:UpdateRepository=$env:UPDATE_REPO" -p:TrimmerSingleWarn=false -o "$appRoot"
+          if ($LASTEXITCODE -ne 0) { throw 'Mambo.App AOT 发布失败' }
+
+          dotnet publish src/Mambo.Updater/Mambo.Updater.csproj --no-restore -c Release -r win-x64 -p:Platform=x64 -o "$updaterOut"
+          if ($LASTEXITCODE -ne 0) { throw 'Mambo.Updater 发布失败' }
+          Copy-Item (Join-Path $updaterOut 'Mambo.Updater.exe') -Destination $appRoot -Force
+
+          Get-ChildItem -Path $appRoot -Filter '*.pdb' -File | Remove-Item -Force
+          Copy-Item (Join-Path $repoRoot 'LICENSE') -Destination $appRoot -Force
+          Copy-Item (Join-Path $repoRoot 'THIRD_PARTY_NOTICES.md') -Destination $appRoot -Force
+
+          $zipPath = Join-Path $distDir "Mambo-$ver-win-x64-portable.zip"
+          [IO.Compression.ZipFile]::CreateFromDirectory($appRoot, $zipPath, [IO.Compression.CompressionLevel]::Optimal, $false)
+
+          & $env:MAMBO_ISCC_PATH '/Qp' "/DMyAppVersion=$ver" "/DPublishDir=$appRoot" "/DInstallerOutputDir=$distDir" (Join-Path $repoRoot 'installer\Mambo.iss')
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup 安装包生成失败' }
+
+          Get-ChildItem $distDir
+
+      - name: 上传构建产物 (Artifacts)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mambo-Fixed-Windows-v${{ steps.meta.outputs.version }}
+          path: |
+            artifacts/dist/*.exe
+            artifacts/dist/*.zip
+          retention-days: 90
+
+      - name: 自动发布到 GitHub Releases
+        uses: softprops/action-gh-release@v2
+        continue-on-error: true
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Mambo 修复版 v${{ steps.meta.outputs.version }}
+          body: |
+            基于原生 WinUI 3 + .NET 10 Native AOT + libmpv 云编译，本机免装任何运行环境：
+            - **安装版**：`Mambo-${{ steps.meta.outputs.version }}-win-x64-setup.exe`
+            - **便携版**：`Mambo-${{ steps.meta.outputs.version }}-win-x64-portable.zip`
+          files: |
+            artifacts/dist/*.exe
+            artifacts/dist/*.zip
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
