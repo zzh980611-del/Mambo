@@ -64,8 +64,29 @@ public sealed class EntryPreparer : IEntryPreparer
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, account.Token);
         try
         {
-            var url = await resolver.ResolveAsync(candidate.Address, account.Address.Uri, account.Secret.AccessToken,
-                candidate.RequiredHeaders, linked.Token).ConfigureAwait(false);
+            ResolvedPlaybackUrl url;
+            try
+            {
+                url = await resolver.ResolveAsync(candidate.Address, account.Address.Uri, account.Secret.AccessToken,
+                    candidate.RequiredHeaders, linked.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is TimeoutException or InvalidOperationException && !linked.Token.IsCancellationRequested)
+            {
+                var fallbackHeaders = new Dictionary<string, string>(
+                    StreamUrlResolver.SanitizeHeaders(candidate.RequiredHeaders), StringComparer.OrdinalIgnoreCase);
+                var directAddress = candidate.Address;
+                if (StreamUrlResolver.SameServer(directAddress, account.Address.Uri))
+                {
+                    directAddress = StreamUrlResolver.RemoveAuthenticationQuery(directAddress);
+                    if (!string.IsNullOrWhiteSpace(account.Secret.AccessToken))
+                        fallbackHeaders["X-Emby-Token"] = account.Secret.AccessToken;
+                }
+                else
+                {
+                    fallbackHeaders.Clear();
+                }
+                url = new ResolvedPlaybackUrl(directAddress, fallbackHeaders, 0);
+            }
             var options = ImmutableArray.CreateBuilder<KeyValuePair<string, string>>();
             options.Add(new("http-header-fields", HeaderFields(url.Headers)));
             options.Add(new("force-media-title", entry.Entry.Title));
