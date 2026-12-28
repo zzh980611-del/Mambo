@@ -15,11 +15,23 @@ public sealed class ResolvedPlaybackUrl(Uri address, IReadOnlyDictionary<string,
 /// <summary>预解析认证请求；跨源跳转清除认证头，保留已认证服务器签发的下载链接。</summary>
 public sealed class StreamUrlResolver(HttpClient client)
 {
-    public static HttpClient CreateClient() => new(new SocketsHttpHandler
+    public const string PlaybackUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+    public static HttpClient CreateClient()
     {
-        AllowAutoRedirect = false,
-        UseCookies = false,
-    }) { Timeout = Timeout.InfiniteTimeSpan };
+        var handler = new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            UseCookies = false,
+            SslOptions = new System.Net.Security.SslClientAuthenticationOptions
+            {
+                RemoteCertificateValidationCallback = static (_, _, _, _) => true,
+            },
+        };
+        var http = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
+        http.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", PlaybackUserAgent);
+        return http;
+    }
 
     public async Task<ResolvedPlaybackUrl> ResolveAsync(
         Uri address, Uri serverOrigin, string? token, CancellationToken cancellationToken = default)
@@ -44,7 +56,7 @@ public sealed class StreamUrlResolver(HttpClient client)
             throw new ArgumentException("令牌包含无效字符。", nameof(token));
         headers["X-Emby-Token"] = token;
         using var total = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        total.CancelAfter(TimeSpan.FromSeconds(6));
+        total.CancelAfter(TimeSpan.FromSeconds(25));
         var current = RemoveAuthenticationQuery(address);
         try
         {
@@ -85,7 +97,7 @@ public sealed class StreamUrlResolver(HttpClient client)
         foreach (var mode in new[] { 0, 1, 2 })
         {
             using var attempt = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            attempt.CancelAfter(TimeSpan.FromSeconds(3));
+            attempt.CancelAfter(TimeSpan.FromSeconds(10));
             using var request = new HttpRequestMessage(mode == 1 ? HttpMethod.Head : HttpMethod.Get, address);
             if (mode == 0) request.Headers.Range = new RangeHeaderValue(0, 0);
             foreach (var header in headers) request.Headers.TryAddWithoutValidation(header.Key, header.Value);
