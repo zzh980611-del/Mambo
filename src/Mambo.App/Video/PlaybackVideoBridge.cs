@@ -99,7 +99,7 @@ internal sealed class PlaybackVideoBridge : IDisposable
         if (settings.HdrMode != appliedSettings?.HdrMode)
             hdr?.SetMode(settings.HdrMode);
         if (settings.HardwareDecoding != appliedSettings?.HardwareDecoding)
-            engine.Core.SetProperty("hwdec", settings.HardwareDecoding == HardwareDecodingMode.Off ? "no" : "d3d11va");
+            engine.Core.SetProperty("hwdec", settings.HardwareDecoding == HardwareDecodingMode.Off ? "no" : "auto-safe");
         appliedSettings = settings;
     }
     private Task DetachAsync()
