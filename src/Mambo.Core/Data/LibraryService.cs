@@ -56,7 +56,7 @@ public sealed partial class LibraryService : ILibraryService, IDisposable
     public IQuery<ImmutableArray<MediaItem>> ObserveContinueWatching(CancellationToken scopeToken = default) =>
         Observe("continue", "", async (account, token) =>
         {
-            var response = await GetItemsAsync(account, RequestPriority.Foreground, token, ResumeParameters(0, 16)).ConfigureAwait(false);
+            var response = await GetResumeItemsAsync(account, 0, 16, token).ConfigureAwait(false);
             return await ResumeCardsAsync(account, response.Items ?? [], home: true, token).ConfigureAwait(false);
         }, scope: scopeToken);
     public IQuery<ImmutableArray<MediaItem>> ObserveLatest(string libraryId, CancellationToken scopeToken = default) =>
@@ -69,7 +69,7 @@ public sealed partial class LibraryService : ILibraryService, IDisposable
         }, scope: scopeToken);
     public IPagedQuery<MediaItem> ObserveRecent(int pageSize = 120, CancellationToken scopeToken = default) =>
         Paged("recent", "", pageSize, (account, offset, count, token) =>
-            GetItemsAsync(account, RequestPriority.Foreground, token, ResumeParameters(offset, count)), scope: scopeToken);
+            GetResumeItemsAsync(account, offset, count, token), scope: scopeToken);
 
     public IPagedQuery<MediaItem> ObserveLibrary(string libraryId, LibraryQuery query, int pageSize = 60,
         CancellationToken scopeToken = default)
@@ -288,6 +288,30 @@ public sealed partial class LibraryService : ILibraryService, IDisposable
     private Task<EmbyItems> GetItemsAsync(AccountSession account, RequestPriority priority, CancellationToken token,
         params (string Name, string Value)[] parameters) => requests.RunAsync(ct => api.ItemsAsync(account,
             "Users/" + EmbyApi.Escape(account.Secret.UserId) + "/Items?" + Query(parameters), ct), priority, scopeToken: token);
+
+    private async Task<EmbyItems> GetResumeItemsAsync(AccountSession account, int offset, int count, CancellationToken token)
+    {
+        try
+        {
+            return await GetItemsAsync(account, RequestPriority.Foreground, token, ResumeParameters(offset, count)).ConfigureAwait(false);
+        }
+        catch (AppException error) when (error.Error.Status is 400 or 404 or 405 or 500 or 501 && !token.IsCancellationRequested)
+        {
+            var parameters = new List<(string Name, string Value)>
+            {
+                ("Limit", Number(count)),
+                ("Recursive", "true"),
+                ("Fields", EmbyApi.ResumeFields),
+                ("ImageTypeLimit", "1"),
+            };
+            if (offset > 0) parameters.Add(("StartIndex", Number(offset)));
+            var path = "Users/" + EmbyApi.Escape(account.Secret.UserId) + "/Items/Resume?" + Query(parameters.ToArray());
+            var fallback = await requests.RunAsync(ct => api.ItemsAsync(account, path, ct), RequestPriority.Foreground, scopeToken: token).ConfigureAwait(false);
+            if (fallback.Items is { Length: > 0 } items && items.Length > count)
+                fallback = fallback with { Items = items[..count] };
+            return fallback;
+        }
+    }
     private Task<MediaItem> FetchDetailAsync(AccountSession account, string itemId, RequestPriority priority, CancellationToken token)
         => FetchDetailAsync(account, itemId, priority, null, token);
 
