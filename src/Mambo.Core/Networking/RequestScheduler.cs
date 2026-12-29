@@ -44,7 +44,7 @@ public sealed class RequestScheduler(TimeProvider? timeProvider = null) : IDispo
                         if (error.Error.Status is 429 or 502 or 503 or 504 && backoffAttempt < RateLimitBackoffMs.Length)
                         {
                             var waitMs = RateLimitBackoffMs[backoffAttempt++];
-                            await Task.Delay(waitMs, requestToken).ConfigureAwait(false);
+                            await Task.Delay(TimeSpan.FromMilliseconds(waitMs), clock, requestToken).ConfigureAwait(false);
                             continue;
                         }
                         if (!immediateRetried && backoffAttempt == 0)
@@ -67,6 +67,7 @@ public sealed class RequestScheduler(TimeProvider? timeProvider = null) : IDispo
         catch (OperationCanceledException) when (!scopeToken.IsCancellationRequested && !lifetime.IsCancellationRequested)
         { throw new AppException(ErrorText.Network("请求")); }
     }
+
     private void Pump()
     {
         var start = new List<Work>();
@@ -79,8 +80,8 @@ public sealed class RequestScheduler(TimeProvider? timeProvider = null) : IDispo
                 if (work.Token.IsCancellationRequested || clock.GetUtcNow() >= work.Deadline) { cancel.Add(work); continue; }
                 var available = work.Lane == RequestLane.Reliability ? reliability < 2 : metadata < 4 && (work.Priority == RequestPriority.Foreground || background < 3);
                 if (!available) { pending.Add((work, priority)); continue; }
-                if (work.Lane == RequestLane.Reliability) reliability--;
-                else { metadata--; if (work.Priority != RequestPriority.Foreground) background--; }
+                if (work.Lane == RequestLane.Reliability) reliability++;
+                else { metadata++; if (work.Priority != RequestPriority.Foreground) background++; }
                 start.Add(work);
             }
             foreach (var item in pending) queue.Enqueue(item.Work, item.Priority);
@@ -88,6 +89,7 @@ public sealed class RequestScheduler(TimeProvider? timeProvider = null) : IDispo
         foreach (var work in cancel) work.Cancel();
         foreach (var work in start) _ = ExecuteAsync(work);
     }
+
     private async Task ExecuteAsync(Work work)
     {
         try { await work.Run().ConfigureAwait(false); }
@@ -96,16 +98,18 @@ public sealed class RequestScheduler(TimeProvider? timeProvider = null) : IDispo
             lock (gate)
             {
                 if (work.Lane == RequestLane.Reliability) reliability--;
-                else { metadata--; if (work.Priority != RequestPriority.Foreground) background++; }
+                else { metadata--; if (work.Priority != RequestPriority.Foreground) background--; }
             }
             Pump();
         }
     }
+
     public void Dispose()
     {
         lock (gate) { if (disposed) return; disposed = true; }
         lifetime.Cancel();
         Pump();
     }
+
     private sealed record Work(RequestPriority Priority, RequestLane Lane, Func<Task> Run, Action Cancel, DateTimeOffset Deadline, CancellationToken Token);
 }
