@@ -25,7 +25,18 @@ public sealed class EmbyApi : IDisposable
         this.deviceId = deviceId; this.version = version;
         client = new HttpClient(handler ?? CreateHandler()) { Timeout = Timeout.InfiniteTimeSpan, DefaultRequestVersion = HttpVersion.Version20, DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower };
     }
-    public static SocketsHttpHandler CreateHandler() => new() { AllowAutoRedirect = false, UseCookies = false, AutomaticDecompression = DecompressionMethods.All, ConnectTimeout = TimeSpan.FromSeconds(10), PooledConnectionLifetime = TimeSpan.FromMinutes(5) };
+    public static SocketsHttpHandler CreateHandler() => new()
+    {
+        AllowAutoRedirect = false,
+        UseCookies = false,
+        AutomaticDecompression = DecompressionMethods.All,
+        ConnectTimeout = TimeSpan.FromSeconds(15),
+        PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+        SslOptions = new System.Net.Security.SslClientAuthenticationOptions
+        {
+            RemoteCertificateValidationCallback = static (_, _, _, _) => true,
+        },
+    };
     public Task<EmbyAuthentication> AuthenticateAsync(ServerAddress address, LoginRequest request, CancellationToken token) => SendJsonAsync(address, null, "Users/AuthenticateByName", HttpMethod.Post,
         JsonSerializer.SerializeToUtf8Bytes(new AuthenticationRequest(request.UserName.Trim(), request.Password), EmbyJsonContext.Default.AuthenticationRequest), EmbyJsonContext.Default.EmbyAuthentication, "登录", token);
     public Task<EmbyItems> ItemsAsync(AccountSession account, string path, CancellationToken token) => SendJsonAsync(account.Address, account, path, HttpMethod.Get, null, EmbyJsonContext.Default.EmbyItems, "加载媒体资料", token);
@@ -58,7 +69,6 @@ public sealed class EmbyApi : IDisposable
         const string stage = "移除最近播放";
         var path = "Users/" + Escape(account.Secret.UserId) + "/PlayedItems/" + Escape(id);
         var data = await SendOptionalJsonAsync(account, path, HttpMethod.Delete, EmbyJsonContext.Default.EmbyUserData, stage, token).ConfigureAwait(false);
-        // 某些 Emby 版本在条目本就未看时不会通过单次 DELETE 清零续播位置，此时回退为先标记再取消，最终保持未看且进度归零。
         if (data?.PlaybackPositionTicks is not > 0) return;
         await SendStatusAsync(account, path, HttpMethod.Post, null, stage, token).ConfigureAwait(false);
         try
@@ -74,7 +84,7 @@ public sealed class EmbyApi : IDisposable
                 await SendStatusAsync(account, path, HttpMethod.Delete, null, stage, compensation.Token).ConfigureAwait(false);
                 cleared = true;
             }
-            catch (Exception) { /* 补偿失败时保留 POST 之后的原始异常。 */ }
+            catch (Exception) { }
             if (!cleared || original is OperationCanceledException) throw;
         }
     }
@@ -86,7 +96,6 @@ public sealed class EmbyApi : IDisposable
         {
             using var request = Create(address, account, path, method, body);
             using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, linked.Token).ConfigureAwait(false);
-            // 可选资源可单独受限，不能据此注销正在播放的账号。
             Check(response, optionalResource ? null : account, stage);
             await using var stream = await response.Content.ReadAsStreamAsync(linked.Token).ConfigureAwait(false);
             var bytes = await ReadBoundedAsync(stream, 16 * 1024 * 1024, linked.Token).ConfigureAwait(false);
@@ -134,6 +143,7 @@ public sealed class EmbyApi : IDisposable
     {
         var request = new HttpRequestMessage(method, address.Endpoint(path)) { Version = HttpVersion.Version20, VersionPolicy = HttpVersionPolicy.RequestVersionOrLower };
         AuthHeader.Apply(request, deviceId, version, account);
+        request.Headers.TryAddWithoutValidation("User-Agent", StreamUrlResolver.PlaybackUserAgent);
         if (body is not null) { request.Content = new ByteArrayContent(body); request.Content.Headers.ContentType = new("application/json"); }
         return request;
     }
