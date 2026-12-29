@@ -5,9 +5,10 @@ namespace Mambo.Core.Networking;
 public enum RequestPriority { Foreground, Visible, Background }
 public enum RequestLane { Metadata, Reliability }
 
-/// <summary>metadata 四并发，后台最多三；reliability 两并发。截止时间包含排队，GET 可重试一次。</summary>
+/// <summary>metadata 四并发，后台最多三；reliability 两并发。遇到第三方服务器限流 (429/502/503/504) 自动退避重试。</summary>
 public sealed class RequestScheduler(TimeProvider? timeProvider = null) : IDisposable
 {
+    private static readonly int[] RateLimitBackoffMs = [800, 1800, 3200];
     private readonly object gate = new();
     private readonly TimeProvider clock = timeProvider ?? TimeProvider.System;
     private readonly PriorityQueue<Work, (int Priority, long Sequence)> queue = new();
@@ -19,7 +20,8 @@ public sealed class RequestScheduler(TimeProvider? timeProvider = null) : IDispo
     public async Task<T> RunAsync<T>(Func<CancellationToken, Task<T>> operation, RequestPriority priority = RequestPriority.Foreground,
         RequestLane lane = RequestLane.Metadata, bool idempotent = true, CancellationToken scopeToken = default)
     {
-        using var deadline = new CancellationTokenSource(priority == RequestPriority.Foreground ? TimeSpan.FromSeconds(10) : TimeSpan.FromSeconds(20), clock);
+        var timeout = TimeSpan.FromSeconds(20);
+        using var deadline = new CancellationTokenSource(timeout, clock);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(scopeToken, deadline.Token, lifetime.Token);
         var requestToken = linked.Token;
         var completion = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -28,14 +30,36 @@ public sealed class RequestScheduler(TimeProvider? timeProvider = null) : IDispo
             try
             {
                 T value;
-                try { value = await operation(requestToken).ConfigureAwait(false); }
-                catch (AppException error) when (idempotent && error.Error.Retryable && !requestToken.IsCancellationRequested)
-                { value = await operation(requestToken).ConfigureAwait(false); }
+                var backoffAttempt = 0;
+                var immediateRetried = false;
+                while (true)
+                {
+                    try
+                    {
+                        value = await operation(requestToken).ConfigureAwait(false);
+                        break;
+                    }
+                    catch (AppException error) when (idempotent && error.Error.Retryable && !requestToken.IsCancellationRequested)
+                    {
+                        if (error.Error.Status is 429 or 502 or 503 or 504 && backoffAttempt < RateLimitBackoffMs.Length)
+                        {
+                            var waitMs = RateLimitBackoffMs[backoffAttempt++];
+                            await Task.Delay(waitMs, requestToken).ConfigureAwait(false);
+                            continue;
+                        }
+                        if (!immediateRetried && backoffAttempt == 0)
+                        {
+                            immediateRetried = true;
+                            continue;
+                        }
+                        throw;
+                    }
+                }
                 completion.TrySetResult(value);
             }
             catch (OperationCanceledException) when (requestToken.IsCancellationRequested) { completion.TrySetCanceled(requestToken); }
             catch (Exception exception) { completion.TrySetException(exception); }
-        }, () => completion.TrySetCanceled(requestToken), clock.GetUtcNow() + (priority == RequestPriority.Foreground ? TimeSpan.FromSeconds(10) : TimeSpan.FromSeconds(20)), requestToken);
+        }, () => completion.TrySetCanceled(requestToken), clock.GetUtcNow() + timeout, requestToken);
         lock (gate) { ObjectDisposedException.ThrowIf(disposed, this); queue.Enqueue(work, ((int)priority, sequence++)); }
         using var registration = requestToken.Register(Pump);
         Pump();
@@ -55,8 +79,8 @@ public sealed class RequestScheduler(TimeProvider? timeProvider = null) : IDispo
                 if (work.Token.IsCancellationRequested || clock.GetUtcNow() >= work.Deadline) { cancel.Add(work); continue; }
                 var available = work.Lane == RequestLane.Reliability ? reliability < 2 : metadata < 4 && (work.Priority == RequestPriority.Foreground || background < 3);
                 if (!available) { pending.Add((work, priority)); continue; }
-                if (work.Lane == RequestLane.Reliability) reliability++;
-                else { metadata++; if (work.Priority != RequestPriority.Foreground) background++; }
+                if (work.Lane == RequestLane.Reliability) reliability--;
+                else { metadata--; if (work.Priority != RequestPriority.Foreground) background--; }
                 start.Add(work);
             }
             foreach (var item in pending) queue.Enqueue(item.Work, item.Priority);
@@ -72,7 +96,7 @@ public sealed class RequestScheduler(TimeProvider? timeProvider = null) : IDispo
             lock (gate)
             {
                 if (work.Lane == RequestLane.Reliability) reliability--;
-                else { metadata--; if (work.Priority != RequestPriority.Foreground) background--; }
+                else { metadata--; if (work.Priority != RequestPriority.Foreground) background++; }
             }
             Pump();
         }
